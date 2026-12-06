@@ -1014,8 +1014,16 @@ async function enrichForAutofill(payload, env) {
     title_record_found: Boolean(enriched.title_record_found),
     hub_summary: enriched.hub?.summary || {},
     commercial_summary: enriched.commercial?.summary || null,
+    estimated_scores: estimatedSliders(inferData(estimateBuilding(enriched), {})),
     logs: enriched.logs,
   };
+}
+
+function estimateBuilding(enriched) {
+  const building = mergeBuildingInfo(enriched.location, enriched.record, {});
+  building.hub_summary = enriched.hub?.summary || {};
+  building.commercial_summary = enriched.commercial?.summary || null;
+  return building;
 }
 
 function mergeBuildingInfo(candidate, record, manual) {
@@ -1067,7 +1075,7 @@ function inferData(buildingInfo, overrides) {
   const activeBonus = ["정상 사용", "부분 사용"].includes(status) ? 0.4 : 0;
   const useSpaceBonus = ["공장", "창고", "학교", "문화시설"].includes(use) ? 0.5 : 0;
   const compactBonus = area / floors <= 500 ? 0.4 : 0;
-  return {
+  const data = {
     physical: {
       structure_condition: scoreFrom(overrides, "structure_condition", ageCondition + activeBonus),
       facility_condition: scoreFrom(overrides, "facility_condition", ageCondition - 0.3),
@@ -1118,40 +1126,60 @@ function inferData(buildingInfo, overrides) {
       marketability: scoreFrom(overrides, "marketability", 3.5),
     },
   };
-  return applyContextSignals(data, buildingInfo);
+  return applyContextSignals(data, buildingInfo, overrides);
 }
 
-function applyContextSignals(data, buildingInfo) {
+// Public data (shops within 500 m, zoning, register details) moves the estimates the user did not set.
+// It blends with the estimate rather than only raising it, so a quiet street counts against a building too.
+function applyContextSignals(data, buildingInfo, overrides = {}) {
   const commercial = buildingInfo.commercial_summary || {};
   const hub = buildingInfo.hub_summary || {};
+  const userSet = (key) => overrides?.[key] !== undefined && overrides?.[key] !== null && overrides?.[key] !== "";
+  const blend = (group, key, signal) => {
+    if (!userSet(key)) data[group][key] = Math.round(clamp(avg([data[group][key], signal]), 1, 5) * 100) / 100;
+  };
+  const raise = (group, key, floor) => {
+    if (!userSet(key)) data[group][key] = Math.max(data[group][key], floor);
+  };
   if (commercial.store_count !== undefined) {
     const density = toNumber(commercial.density_score, 3);
     const diversity = toNumber(commercial.diversity_score, 3);
     const culture = toNumber(commercial.culture_lifestyle_score, 3);
-    data.regional.pedestrian_flow = Math.max(data.regional.pedestrian_flow, density);
-    data.regional.nearby_facilities = Math.max(data.regional.nearby_facilities, diversity);
-    data.social.resident_demand = Math.max(data.social.resident_demand, avg([density, diversity, culture]));
-    data.economic.operation_profit = Math.max(data.economic.operation_profit, avg([density, diversity]));
-    data.economic.marketability = Math.max(data.economic.marketability, avg([density, diversity, culture]));
+    blend("regional", "pedestrian_flow", density);
+    blend("regional", "nearby_facilities", diversity);
+    blend("social", "resident_demand", avg([density, diversity, culture]));
+    blend("economic", "operation_profit", avg([density, diversity]));
+    blend("economic", "marketability", avg([density, diversity, culture]));
   }
   if (hub.floor_area_sum) {
-    data.physical.plan_flexibility = Math.max(data.physical.plan_flexibility, hub.unique_floor_labels >= 3 ? 3.8 : 3.3);
+    raise("physical", "plan_flexibility", hub.unique_floor_labels >= 3 ? 3.8 : 3.3);
   }
   if (hub.public_area_sum && hub.exclusive_area_sum) {
     const commonRatio = hub.public_area_sum / Math.max(hub.exclusive_area_sum, 1);
-    if (commonRatio >= 0.25) data.spatial.circulation = Math.max(data.spatial.circulation, 3.8);
+    if (commonRatio >= 0.25) raise("spatial", "circulation", 3.8);
   }
   if (hub.house_price_avg) {
-    data.economic.marketability = Math.max(data.economic.marketability, 3.7);
+    raise("economic", "marketability", 3.7);
   }
   if ((hub.district_names || []).some((name) => /상업|준주거|중심/.test(String(name)))) {
-    data.regional.pedestrian_flow = Math.max(data.regional.pedestrian_flow, 4);
-    data.economic.operation_profit = Math.max(data.economic.operation_profit, 4);
+    raise("regional", "pedestrian_flow", 4);
+    raise("economic", "operation_profit", 4);
   }
   if ((hub.district_names || []).some((name) => /보전|자연|녹지|경관|문화재/.test(String(name)))) {
     data.identity.code_barrier = Math.min(data.identity.code_barrier, 2.8);
   }
   return data;
+}
+
+// The twelve values the page shows as sliders, estimated from the building before the user touches them
+const SLIDER_KEYS = [
+  ["physical", "structure_condition"], ["physical", "facility_condition"], ["physical", "leak_crack"], ["physical", "plan_flexibility"],
+  ["spatial", "outdoor_space"], ["spatial", "rooftop_potential"], ["spatial", "ground_floor_openness"], ["regional", "pedestrian_flow"],
+  ["social", "resident_demand"], ["environmental", "material_reuse"], ["identity", "heritage_value"], ["economic", "operation_profit"],
+];
+
+function estimatedSliders(data) {
+  return Object.fromEntries(SLIDER_KEYS.map(([group, key]) => [key, Math.round(data[group][key] * 2) / 2]));
 }
 
 const AXIS_WEIGHTS = {
@@ -1231,6 +1259,8 @@ function extractRisks(data, buildingInfo = {}) {
   if (data.identity.code_barrier <= 2.5) risks.push("용도변경, 피난, 소방, 접근성 기준 사전 검토 필요");
   const hub = buildingInfo.hub_summary || {};
   const commercial = buildingInfo.commercial_summary || {};
+  const year = Number(buildingInfo.year_built || 0);
+  if (year && year < 1988) risks.push("1988년 내진설계 의무화 이전 준공: 내진 성능 확인 필요");
   if ((hub.district_names || []).some((name) => /보전|자연|녹지|경관|문화재/.test(String(name)))) risks.push("지역지구구역 조건상 개발 강도와 용도변경 검토 필요");
   if (commercial.store_count !== undefined && commercial.store_count < 8) risks.push("반경 500m 생활상권 밀도가 낮아 운영 프로그램의 목적지화 전략 필요");
   return risks.length ? risks : ["치명적 위험 요소는 낮음"];
@@ -1270,9 +1300,12 @@ function priorityStrategies(types, risks) {
 
 function formatKrw(value) {
   const number = Number(value || 0);
-  if (number >= 100000000) return `${(number / 100000000).toFixed(1)}억 원`;
-  if (number >= 10000) return `${Math.round(number / 10000).toLocaleString()}만 원`;
-  return `${Math.round(number).toLocaleString()}원`;
+  const abs = Math.abs(number);
+  // the sign goes in front, so losses (a negative cumulative cash flow) read in 억/만 like gains
+  const sign = number < 0 ? "-" : "";
+  if (abs >= 100000000) return `${sign}${(abs / 100000000).toFixed(1)}억 원`;
+  if (abs >= 10000) return `${sign}${Math.round(abs / 10000).toLocaleString()}만 원`;
+  return `${sign}${Math.round(abs).toLocaleString()}원`;
 }
 
 function estimateCost(data, buildingInfo, total, types) {
@@ -1364,10 +1397,13 @@ function compareApproaches(data, buildingInfo, total, cost) {
   });
 }
 
+// Five years after regeneration: the extra yearly income over today (ramping up as the place gets known),
+// against the net investment
 function projection(cost) {
   let cumulative = -cost.net_cost;
+  const gain = cost.net_annual_gain ?? cost.net_annual_cashflow;
   return [1, 2, 3, 4, 5].map((year) => {
-    const annual = cost.net_annual_cashflow * (0.72 + year * 0.07);
+    const annual = gain * (0.72 + year * 0.07);
     cumulative += annual;
     return { year: `${year}년차`, annual: Math.round(annual), annual_label: formatKrw(annual), cumulative: Math.round(cumulative), cumulative_label: formatKrw(cumulative) };
   });
@@ -1375,7 +1411,9 @@ function projection(cost) {
 
 function modules(data, buildingInfo, types, programs, cost, comparison) {
   const sustainability = clamp(avg([data.environmental.structure_reuse, data.environmental.material_reuse, data.environmental.insulation, data.environmental.natural_light, data.environmental.natural_ventilation, data.physical.structure_condition]) / 5 * 100, 0, 100);
-  const risk = clamp((6 - data.physical.structure_condition) * 16 + (6 - data.physical.facility_condition) * 9 + (6 - data.physical.leak_crack) * 12 + (cost.age >= 40 ? 12 : cost.age >= 25 ? 7 : 2), 0, 100);
+  // 0 when structure, services and leaks are all 5; 85 when all are 1; age adds up to 15
+  const weakness = ((5 - data.physical.structure_condition) * 0.4 + (5 - data.physical.facility_condition) * 0.25 + (5 - data.physical.leak_crack) * 0.35) / 4;
+  const risk = clamp(weakness * 85 + (cost.age >= 40 ? 15 : cost.age >= 25 ? 8 : 2), 0, 100);
   const identity = clamp(avg(Object.values(data.identity)) / 5 * 100, 0, 100);
   const repair = comparison.find((row) => row.approach === "보수 중심") || {};
   const regen = comparison.find((row) => row.approach === "건축재생 디자인") || {};
@@ -1515,6 +1553,12 @@ async function analyzeBuilding(payload, env) {
   const strategies = priorityStrategies(types, risks);
   const cost = estimateCost(data, building, scoreResult.total, types);
   const comparison = compareApproaches(data, building, scoreResult.total, cost);
+  // the headline payback, the chart and the call use the same figure as the comparison table:
+  // net investment over the income it adds to today's
+  const regen = comparison.find((row) => row.approach === "건축재생 디자인") || {};
+  const current = comparison.find((row) => row.approach === "현재 유지") || {};
+  cost.net_annual_gain = Math.round((regen.annual_cashflow || 0) - (current.annual_cashflow || 0));
+  cost.payback_years = regen.payback ?? null;
   return {
     ok: true,
     building,
