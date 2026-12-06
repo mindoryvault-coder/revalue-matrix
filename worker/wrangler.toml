@@ -8,4 +8,4 @@ enabled = true
 [vars]
 MOLIT_SIGUNGU_CD = ""
 MOLIT_BJDONG_CD = ""
-ALLOWED_ORIGINS = "https://mindoryvault-coder.github.io,https://revalue-matrix.mindoryvault.workers.dev"
+ALLOWED_ORIGINS = "https://mindoryvault-coder.github.io,https://revalue-matrix.mindoryvault.workers.dev,https://junhosong.com,https://www.junhosong.com"
