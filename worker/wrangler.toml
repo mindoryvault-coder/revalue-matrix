@@ -9,3 +9,17 @@ enabled = true
 MOLIT_SIGUNGU_CD = ""
 MOLIT_BJDONG_CD = ""
 ALLOWED_ORIGINS = "https://mindoryvault-coder.github.io,https://revalue-matrix.mindoryvault.workers.dev,https://junhosong.com,https://www.junhosong.com"
+# No access code (set to "true" to ask for SITE_ACCESS_TOKEN again). OPENAI_MODEL is the model /api/insight uses.
+REQUIRE_SITE_TOKEN = "false"
+OPENAI_MODEL = "gpt-5-mini"
+
+# Per-visitor limits (keyed by IP): all API calls, and the paid AI reading separately.
+[[ratelimits]]
+name = "API_LIMITER"
+namespace_id = "41001"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "AI_LIMITER"
+namespace_id = "41002"
+simple = { limit = 4, period = 60 }
